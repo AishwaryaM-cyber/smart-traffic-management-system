@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Smart AI Traffic Management & Stable Route Guidance</title>
+  
+  <!-- CDNs for browser execution without build step requirement -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            brand: { 50: '#eff6ff', 100: '#dbeafe', 500: '#3b82f6', 600: '#2563eb', 700: '#1d4ed8', 800: '#1e40af', 900: '#1e3a8a', 950: '#172554' }
+          }
+        }
+      }
+    }
+  </script>
+  
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
+  <script src="https://unpkg.com/axios/dist/axios.min.js"></script>
+  
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
+    body { font-family: 'Inter', sans-serif; }
+    
+    .glass-panel {
+      background: rgba(15, 23, 42, 0.85);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .glass-card {
+      background: rgba(30, 41, 59, 0.75);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .leaflet-container {
+      width: 100%; height: 100%; background: #0f172a !important; border-radius: 0.75rem;
+    }
+    .leaflet-tile {
+      filter: brightness(0.7) invert(1) contrast(3) hue-rotate(200deg) saturate(0.3);
+    }
+    .vehicle-marker-icon {
+      display: flex; align-items: center; justify-content: center;
+      width: 28px; height: 28px; background: #2563eb; border: 2px solid #ffffff;
+      border-radius: 50%; box-shadow: 0 4px 10px rgba(0,0,0,0.5); color: #fff;
+      font-weight: bold; font-size: 11px;
+    }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 antialiased min-h-screen">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+    const API_BASE = '/api/v1';
+
+    // Map Component
+    function MapView({ nodes = [], edges = [], vehicles = [], incidents = [], activeRoute = null, onEdgeClick }) {
+      const mapRef = useRef(null);
+      const leafletMap = useRef(null);
+      const layersRef = useRef({ edges: {}, vehicles: {}, routePolyline: null });
+
+      useEffect(() => {
+        if (!mapRef.current || leafletMap.current || !window.L) return;
+        const L = window.L;
+        const map = L.map(mapRef.current, { center: [40.7128, -74.0060], zoom: 14, zoomControl: false });
+        L.control.zoom({ position: 'bottomright' }).addTo(map);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+        leafletMap.current = map;
+
+        return () => {
+          if (leafletMap.current) { leafletMap.current.remove(); leafletMap.current = null; }
+        };
+      }, []);
+
+      useEffect(() => {
+        if (!leafletMap.current || !window.L || !nodes.length) return;
+        const L = window.L;
+        const map = leafletMap.current;
+        const nodeMap = {};
+        nodes.forEach(n => nodeMap[n.id] = n);
+
+        edges.forEach(edge => {
+          const src = nodeMap[edge.source];
+          const tgt = nodeMap[edge.target];
+          if (!src || !tgt) return;
+
+          let color = '#10b981';
+          if (edge.congestion === 'MODERATE') color = '#f59e0b';
+          if (edge.congestion === 'CONGESTED') color = '#ef4444';
+          if (edge.congestion === 'CLOSED') color = '#0f172a';
+
+          if (layersRef.current.edges[edge.id]) {
+            layersRef.current.edges[edge.id].setStyle({ color });
+          } else {
+            const polyline = L.polyline([[src.lat, src.lng], [tgt.lat, tgt.lng]], { color, weight: 6, opacity: 0.85 }).addTo(map);
+            polyline.on('click', () => { if (onEdgeClick) onEdgeClick(edge); });
+            polyline.bindTooltip(`<b>${edge.road_name}</b><br/>Speed: ${edge.avg_speed || 50} km/h<br/>Vehicles: ${edge.density || 0}/${edge.capacity || 10}`);
+            layersRef.current.edges[edge.id] = polyline;
+          }
+        });
+      }, [nodes, edges]);
+
+      useEffect(() => {
+        if (!leafletMap.current || !window.L) return;
+        const L = window.L;
+        const map = leafletMap.current;
+        const activeIds = new Set(vehicles.map(v => v.id));
+
+        Object.keys(layersRef.current.vehicles).forEach(vid => {
+          if (!activeIds.has(vid)) {
+            map.removeLayer(layersRef.current.vehicles[vid]);
+            delete layersRef.current.vehicles[vid];
+          }
+        });
+
+        vehicles.forEach(v => {
+          if (!v.lat || !v.lng) return;
+          const customIcon = L.divIcon({
+            className: 'custom-vehicle-div',
+            html: `<div class="vehicle-marker-icon">${v.id.replace('V-', '')}</div>`,
+            iconSize: [28, 28]
+          });
+
+          if (layersRef.current.vehicles[v.id]) {
+            layersRef.current.vehicles[v.id].setLatLng([v.lat, v.lng]);
+          } else {
+            const marker = L.marker([v.lat, v.lng], { icon: customIcon }).addTo(map);
+            marker.bindTooltip(`<b>${v.driver_name} (${v.id})</b><br/>Speed: ${Math.round(v.speed_kmh)} km/h`);
+            layersRef.current.vehicles[v.id] = marker;
+          }
+        });
+      }, [vehicles]);
+
+      useEffect(() => {
+        if (!leafletMap.current || !window.L) return;
+        const L = window.L;
+        const map = leafletMap.current;
+        if (layersRef.current.routePolyline) {
+          map.removeLayer(layersRef.current.routePolyline);
+          layersRef.current.routePolyline = null;
+        }
+        if (activeRoute && activeRoute.route_coordinates && activeRoute.route_coordinates.length > 1) {
+          const latlngs = activeRoute.route_coordinates.map(c => [c.lat, c.lng]);
+          layersRef.current.routePolyline = L.polyline(latlngs, { color: '#3b82f6', weight: 8, opacity: 0.9, dashArray: '10, 10' }).addTo(map);
+        }
+      }, [activeRoute]);
+
+      return (
+        <div className="relative w-full h-full min-h-[450px] rounded-xl overflow-hidden shadow-2xl border border-slate-700/50">
+          <div ref={mapRef} className="w-full h-full min-h-[450px]" />
+          <div className="absolute top-4 left-4 z-[1000] glass-panel p-3 rounded-lg flex items-center space-x-4 text-xs font-medium">
+            <div className="flex items-center space-x-1.5"><span className="w-3 h-3 rounded-full bg-emerald-500"></span><span>Free Flow</span></div>
+            <div className="flex items-center space-x-1.5"><span className="w-3 h-3 rounded-full bg-amber-500"></span><span>Moderate</span></div>
+            <div className="flex items-center space-x-1.5"><span className="w-3 h-3 rounded-full bg-rose-500"></span><span>Congested</span></div>
+            <div className="flex items-center space-x-1.5"><span className="w-3 h-3 rounded-full bg-slate-900 border border-slate-600"></span><span>Road Closed</span></div>
+          </div>
+        </div>
+      );
+    }
+
+    // Dashboard View Component
+    function DashboardView({ nodes, edges, vehicles, incidents, analytics, onTriggerIncident, onClearIncident }) {
+      const [selectedEdge, setSelectedEdge] = useState(null);
+      const [incidentType, setIncidentType] = useState('ACCIDENT');
+
+      return (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
+            <div className="glass-card p-4 rounded-xl border-l-4 border-brand-500">
+              <p className="text-xs text-slate-400">Connected Vehicles</p>
+              <h3 className="text-2xl font-bold text-white">{analytics?.active_vehicles_count || vehicles.length || 0}</h3>
+              <p className="text-[10px] text-emerald-400">● Live GPS Sync</p>
+            </div>
+            <div className="glass-card p-4 rounded-xl border-l-4 border-emerald-500">
+              <p className="text-xs text-slate-400">City Avg Speed</p>
+              <h3 className="text-2xl font-bold text-white">{analytics?.average_city_speed_kmh || 48.5} <span className="text-xs font-normal">km/h</span></h3>
+              <p className="text-[10px] text-emerald-400">+4.2% Flow Efficiency</p>
+            </div>
+            <div className="glass-card p-4 rounded-xl border-l-4 border-amber-500">
+              <p className="text-xs text-slate-400">Congested Roads</p>
+              <h3 className="text-2xl font-bold text-white">{analytics?.congested_roads_count || 0}</h3>
+              <p className="text-[10px] text-amber-400">Monitored Segments</p>
+            </div>
+            <div className="glass-card p-4 rounded-xl border-l-4 border-brand-400">
+              <p className="text-xs text-slate-400">Route Stability</p>
+              <h3 className="text-2xl font-bold text-white">{analytics?.system_stability_score || 98.5}%</h3>
+              <p className="text-[10px] text-brand-300">Emergency-only Reroutes</p>
+            </div>
+            <div className="glass-card p-4 rounded-xl border-l-4 border-purple-500">
+              <p className="text-xs text-slate-400">AI Load Balance</p>
+              <h3 className="text-2xl font-bold text-white">{analytics?.social_optimum_load_balance_score || 94.2}</h3>
+              <p className="text-[10px] text-purple-300">Social Optimum Score</p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="lg:col-span-2 h-[540px]">
+              <MapView nodes={nodes} edges={edges} vehicles={vehicles} incidents={incidents} onEdgeClick={setSelectedEdge} />
+            </div>
+
+            <div className="space-y-4">
+              <div className="glass-panel p-5 rounded-xl space-y-4">
+                <h3 className="text-sm font-bold text-white">⚡ Incident Control Panel</h3>
+                {selectedEdge ? (
+                  <div className="bg-slate-800 p-3 rounded-lg space-y-3">
+                    <div className="text-sm font-bold text-brand-300">{selectedEdge.road_name}</div>
+                    <select value={incidentType} onChange={e => setIncidentType(e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-white">
+                      <option value="ACCIDENT">🚗 Vehicle Accident</option>
+                      <option value="ROAD_CLOSURE">🚧 Road Closure</option>
+                      <option value="SEVERE_JAM">🚦 Severe Traffic Jam</option>
+                    </select>
+                    <div className="flex space-x-2">
+                      <button onClick={() => { onTriggerIncident(selectedEdge.id, incidentType); setSelectedEdge(null); }} className="flex-1 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs py-2 rounded">Trigger</button>
+                      <button onClick={() => setSelectedEdge(null)} className="bg-slate-700 text-slate-300 text-xs py-2 px-3 rounded">Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400 italic bg-slate-800/40 p-3 rounded-lg">👉 Click any road line on the map to inject traffic jams or accidents.</p>
+                )}
+
+                <div className="space-y-2">
+                  <div className="text-xs font-bold text-slate-300">Active Incidents ({incidents.length})</div>
+                  {incidents.length === 0 ? (
+                    <p className="text-xs text-emerald-400 bg-emerald-950/30 p-3 rounded-lg border border-emerald-800/40">✓ All roads clear.</p>
+                  ) : (
+                    incidents.map(inc => (
+                      <div key={inc.id || inc.road_segment_id} className="bg-rose-950/40 border border-rose-800/50 p-2.5 rounded-lg flex items-center justify-between text-xs">
+                        <div>
+                          <span className="font-bold text-rose-300">{inc.type}</span>
+                          <p className="text-[10px] text-slate-400">{inc.road_segment_id}</p>
+                        </div>
+                        <button onClick={() => onClearIncident(inc.road_segment_id)} className="bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] px-2 py-1 rounded">Clear</button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // Driver Mobile App View Component
+    function DriverAppView({ nodes, edges, vehicles, incidents, onCalculateRoute }) {
+      const [origin, setOrigin] = useState('N1');
+      const [dest, setDest] = useState('N16');
+      const [route, setRoute] = useState(null);
+      const [isNavigating, setIsNavigating] = useState(false);
+
+      const handleNav = async () => {
+        const r = await onCalculateRoute(origin, dest);
+        if (r) { setRoute(r); setIsNavigating(true); }
+      };
+
+      return (
+        <div className="max-w-4xl mx-auto grid grid-cols-1 md:grid-cols-12 gap-8 items-start">
+          <div className="md:col-span-5 flex justify-center">
+            <div className="w-[340px] h-[640px] bg-slate-950 rounded-[45px] p-3 border-[6px] border-slate-800 shadow-2xl relative flex flex-col justify-between overflow-hidden">
+              <div className="w-full h-full bg-slate-900 rounded-[35px] overflow-hidden flex flex-col relative">
+                <div className="p-3 bg-slate-800 border-b border-slate-700 flex items-center justify-between">
+                  <span className="text-xs font-bold text-white">SmartRoute Mobile AI</span>
+                  <span className="text-[10px] text-emerald-400 font-bold">GPS Live</span>
+                </div>
+                <div className="flex-1">
+                  <MapView nodes={nodes} edges={edges} vehicles={vehicles} incidents={incidents} activeRoute={route} />
+                </div>
+                <div className="p-4 bg-slate-900 border-t border-slate-800 space-y-3">
+                  {!isNavigating ? (
+                    <div className="space-y-2">
+                      <div className="text-xs font-bold text-slate-200">Plan Stable Trip</div>
+                      <select value={origin} onChange={e => setOrigin(e.target.value)} className="w-full bg-slate-800 text-white text-xs p-2 rounded">
+                        {nodes.map(n => <option key={n.id} value={n.id}>{n.name} ({n.id})</option>)}
+                      </select>
+                      <select value={dest} onChange={e => setDest(e.target.value)} className="w-full bg-slate-800 text-white text-xs p-2 rounded">
+                        {nodes.map(n => <option key={n.id} value={n.id}>{n.name} ({n.id})</option>)}
+                      </select>
+                      <button onClick={handleNav} className="w-full bg-brand-600 hover:bg-brand-500 text-white font-bold text-xs py-2.5 rounded-xl">Calculate Stable Route</button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="bg-slate-800 p-3 rounded-xl border border-brand-500/30">
+                        <div className="text-xs font-bold text-white">In 200m, Continue Straight</div>
+                        <div className="text-[10px] text-slate-400">Broadway Ave • Route Locked for Driver Stability</div>
+                      </div>
+                      <button onClick={() => setIsNavigating(false)} className="w-full bg-rose-600 text-white text-xs font-bold py-2 rounded-lg">End Trip</button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+          <div className="md:col-span-7 space-y-4">
+            <div className="glass-panel p-6 rounded-2xl border border-brand-500/30 space-y-3">
+              <h3 className="text-xl font-bold text-white">Route Stability Lock</h3>
+              <p className="text-xs text-slate-300">Eliminates constant route jitter. Reroutes <span className="underline">only</span> during severe emergency accidents or closures.</p>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // Main App Component
+    function App() {
+      const [activeTab, setActiveTab] = useState('dashboard');
+      const [nodes, setNodes] = useState([]);
+      const [edges, setEdges] = useState([]);
+      const [vehicles, setVehicles] = useState([]);
+      const [incidents, setIncidents] = useState([]);
+      const [analytics, setAnalytics] = useState(null);
+
+      const fetchData = async () => {
+        try {
+          const g = await axios.get(`${API_BASE}/routes/network-graph`);
+          if (g.data) { setNodes(g.data.nodes || []); setEdges(g.data.edges || []); setIncidents(g.data.incidents || []); }
+          const v = await axios.get(`${API_BASE}/vehicles`);
+          if (v.data) setVehicles(v.data);
+          const a = await axios.get(`${API_BASE}/analytics/summary`);
+          if (a.data) setAnalytics(a.data);
+        } catch (e) {}
+      };
+
+      useEffect(() => {
+        fetchData();
+        const socket = io('/', { transports: ['websocket', 'polling'] });
+        socket.on('vehicle_positions_update', setVehicles);
+        socket.on('incident_reported', fetchData);
+        socket.on('incident_cleared', fetchData);
+        const interval = setInterval(fetchData, 4000);
+        return () => { socket.disconnect(); clearInterval(interval); };
+      }, []);
+
+      const handleTrigger = async (id, type) => {
+        await axios.post(`${API_BASE}/incidents`, { road_segment_id: id, type });
+        fetchData();
+      };
+
+      const handleClear = async (id) => {
+        await axios.delete(`${API_BASE}/incidents/${id}`);
+        fetchData();
+      };
+
+      const handleCalc = async (orig, dest) => {
+        const res = await axios.post(`${API_BASE}/routes/calculate`, { origin_node_id: orig, destination_node_id: dest });
+        return res.data;
+      };
+
+      return (
+        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+          <header className="bg-slate-900 border-b border-slate-800 p-4 sticky top-0 z-50">
+            <div className="max-w-7xl mx-auto flex items-center justify-between">
+              <div className="font-extrabold text-base text-white">🚀 Smart AI Traffic System</div>
+              <div className="flex space-x-2 bg-slate-800 p-1 rounded-xl">
+                <button onClick={() => setActiveTab('dashboard')} className={`px-4 py-1.5 rounded-lg text-xs font-bold ${activeTab === 'dashboard' ? 'bg-brand-600 text-white' : 'text-slate-400'}`}>City Dashboard</button>
+                <button onClick={() => setActiveTab('driver')} className={`px-4 py-1.5 rounded-lg text-xs font-bold ${activeTab === 'driver' ? 'bg-brand-600 text-white' : 'text-slate-400'}`}>Driver Mobile App</button>
+              </div>
+            </div>
+          </header>
+          <main className="flex-1 max-w-7xl w-full mx-auto p-6">
+            {activeTab === 'dashboard' && <DashboardView nodes={nodes} edges={edges} vehicles={vehicles} incidents={incidents} analytics={analytics} onTriggerIncident={handleTrigger} onClearIncident={handleClear} />}
+            {activeTab === 'driver' && <DriverAppView nodes={nodes} edges={edges} vehicles={vehicles} incidents={incidents} onCalculateRoute={handleCalc} />}
+          </main>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
